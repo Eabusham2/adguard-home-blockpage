@@ -10,9 +10,14 @@ processes can also allocate after the check.  The caller must serialize updates,
 check API readiness separately, and avoid automatically retrying mutations.
 
 The guard requires room for another current AdGuard memory footprint plus
-256 MiB, with an additional 256 MiB of host reserve and 128 MiB below every
-finite cgroup hard/high/memory+swap boundary.  It rejects unavailable or ambiguous
-measurements and rapid growth between two samples one second apart.
+64 MiB, with 64 MiB of host reserve and 32 MiB below each finite cgroup boundary.
+Like Bonsai, available capacity includes free active disk swap and half of free
+active zram swap, subject to AdGuard's ancestor limits.  At least 64 MiB of real
+RAM must be available at check time.  The weighted credit is a heuristic, not a
+prediction of future compression or reserved swap.  Existing compression savings
+are not added again.
+The v2 memory.high throttle remains a conservative boundary, not a hard limit.
+Unavailable required counters and rapid growth between two samples are rejected.
 """
 
 from __future__ import annotations
@@ -32,6 +37,10 @@ MIB = 1024 * 1024
 MAX_PROC_ENTRIES = 65536
 MAX_PROCESSES = 32768
 UNLIMITED_V1 = 1 << 60
+REBUILD_PADDING = 64 * MIB
+HOST_RESERVE = 64 * MIB
+CGROUP_RESERVE = 32 * MIB
+ZRAM_CREDIT_DIVISOR = 2  # Bonsai's 50% credit; keep byte arithmetic integral.
 
 
 class MemoryGuardError(RuntimeError):
@@ -43,6 +52,7 @@ class _Boundary:
     key: str
     usage: int
     limit: int
+    combined: bool = False
 
 
 @dataclass(frozen=True)
@@ -50,10 +60,16 @@ class _Snapshot:
     pid: int
     start_ticks: int
     rss: int
+    process_swap: int
     cg_usage: int
     host_available: int
+    disk_swap_free: int
+    zram_swap_free: int
+    swap_allowance: int | None
     identity: tuple[str, str, str]
     boundaries: tuple[_Boundary, ...]
+    swap_limits: tuple[tuple[str, int | None], ...]
+    swap_areas: tuple[tuple[str, str, int], ...]
 
 
 def _text(path: Path, limit: int = 65536) -> str:
@@ -127,7 +143,7 @@ def _verify_local_api(agh_url: str) -> None:
         ) from None
 
 
-def _process(proc_root: Path) -> tuple[int, int, int, str]:
+def _process(proc_root: Path) -> tuple[int, int, int, int, str]:
     candidates: list[int] = []
     count = 0
     entries = 0
@@ -161,6 +177,7 @@ def _process(proc_root: Path) -> tuple[int, int, int, str]:
     base = proc_root / str(pid)
     status = _text(base / "status")
     rss = _bytes_field(status, "VmRSS")
+    process_swap = _bytes_field(status, "VmSwap")
     if rss <= 0:
         raise MemoryGuardError("AdGuard Home has no usable resident-memory measurement.")
     stat = _text(base / "stat", 16384)
@@ -172,7 +189,7 @@ def _process(proc_root: Path) -> tuple[int, int, int, str]:
     if len(fields) < 20:
         raise MemoryGuardError("AdGuard Home's process identity could not be checked.")
     start_ticks = _number(fields[19])  # Field 22; suffix begins at field 3.
-    return pid, start_ticks, rss, _text(base / "cgroup", 32768)
+    return pid, start_ticks, rss, process_swap, _text(base / "cgroup", 32768)
 
 
 def _absolute_path(value: str) -> PurePosixPath:
@@ -264,7 +281,10 @@ def _limit(path: Path, version: str) -> int | None:
 
 def _cgroup(
     proc_root: Path, cg_root: Path, membership: str,
-) -> tuple[int, tuple[str, str, str], tuple[_Boundary, ...]]:
+) -> tuple[
+    int, tuple[str, str, str], tuple[_Boundary, ...], int | None,
+    tuple[tuple[str, int | None], ...],
+]:
     version, relative = _membership(membership)
     mount = _mount(proc_root, cg_root, version)
     leaf = mount.joinpath(*relative.parts[1:])
@@ -279,6 +299,8 @@ def _cgroup(
         raise MemoryGuardError("The host memory hierarchy is incomplete or inaccessible.") from None
 
     boundaries: list[_Boundary] = []
+    swap_limits: list[tuple[str, int | None]] = []
+    swap_available: int | None = None
     leaf_usage = 0
     current = leaf_real
     while True:
@@ -301,37 +323,121 @@ def _cgroup(
                     value = _limit(path, version)
                     if value is not None:
                         boundaries.append(_Boundary(key + ":" + filename, usage, value))
+                swap_limit = current / "memory.swap.max"
+                swap_usage = current / "memory.swap.current"
+                if swap_limit.exists() != swap_usage.exists():
+                    raise MemoryGuardError("The host memory-and-swap information is incomplete.")
+                if swap_limit.exists():
+                    value = _limit(swap_limit, version)
+                    used = _number(_text(swap_usage, 128))
+                    swap_limits.append((key + ":swap", value))
+                    if value is not None:
+                        room = max(0, value - used)
+                        swap_available = room if swap_available is None else min(swap_available, room)
+                else:
+                    # Older kernels may not expose swap accounting.  RAM-only
+                    # operation remains possible; unverified swap gets no credit.
+                    swap_limits.append((key + ":swap", -1))
+                    swap_available = 0
         else:
             usage = _number(_text(current / "memory.usage_in_bytes", 128))
-            value = _limit(current / "memory.limit_in_bytes", version)
-            if value is not None:
-                boundaries.append(_Boundary(key + ":memory", usage, value))
+            memory_limit = _limit(current / "memory.limit_in_bytes", version)
+            if memory_limit is not None:
+                boundaries.append(_Boundary(key + ":memory", usage, memory_limit))
+            swappiness_path = current / "memory.swappiness"
+            if swappiness_path.exists():
+                swappiness = _number(_text(swappiness_path, 128))
+                if swappiness > 200:
+                    raise MemoryGuardError("The host memory swappiness setting is invalid.")
+                swap_limits.append((key + ":swappiness", swappiness))
+                # v1 limit reclaim strictly forbids swapping at swappiness 0,
+                # even when the combined memory-and-swap limit permits it.
+                if swappiness == 0:
+                    swap_available = 0
+            else:
+                swap_limits.append((key + ":swappiness", -1))
+                swap_available = 0  # Unverified swap policy: retain RAM-only operation.
             swap_limit = current / "memory.memsw.limit_in_bytes"
             swap_usage = current / "memory.memsw.usage_in_bytes"
             if swap_limit.exists() != swap_usage.exists():
                 raise MemoryGuardError("The host memory-and-swap information is incomplete.")
             if swap_limit.exists():
                 value = _limit(swap_limit, version)
+                used = _number(_text(swap_usage, 128))
+                swap_limits.append((key + ":memory+swap", value))
                 if value is not None:
-                    used = _number(_text(swap_usage, 128))
-                    boundaries.append(_Boundary(key + ":memory+swap", used, value))
+                    if memory_limit is None or value < memory_limit:
+                        raise MemoryGuardError("The host memory-and-swap limits are inconsistent.")
+                    # v1 memsw is a combined cap, not a second pool.  Credit
+                    # at most the configured swap portion left after its usage.
+                    room = max(0, value - memory_limit - max(0, used - usage))
+                    swap_available = room if swap_available is None else min(swap_available, room)
+                    boundaries.append(_Boundary(key + ":memory+swap", used, value, True))
+            else:
+                swap_limits.append((key + ":memory+swap", -1))
+                swap_available = 0
         if current == leaf_real:
             leaf_usage = usage
         if at_root:
             break
         current = current.parent
-    return leaf_usage, (version, str(relative), str(mount_real)), tuple(boundaries)
+    return (leaf_usage, (version, str(relative), str(mount_real)), tuple(boundaries),
+            swap_available, tuple(swap_limits))
+
+
+def _cap_swap(disk: int, zram: int, allowance: int) -> tuple[int, int]:
+    """Apply a logical-byte limit before weighting, using the lower credit first."""
+    zram = min(zram, allowance)
+    return min(disk, allowance - zram), zram
+
+
+def _swap_free(
+    proc_root: Path, meminfo: str,
+) -> tuple[int, int, tuple[tuple[str, str, int], ...]]:
+    total = _bytes_field(meminfo, "SwapTotal")
+    free = _bytes_field(meminfo, "SwapFree")
+    if free > total:
+        raise MemoryGuardError("Host free swap could not be checked reliably.")
+    lines = _text(proc_root / "swaps").splitlines()
+    if not lines or lines[0].split() != ["Filename", "Type", "Size", "Used", "Priority"]:
+        raise MemoryGuardError("The active host swap information is unavailable.")
+    disk = zram = 0
+    areas: dict[str, tuple[str, str, int]] = {}
+    for line in lines[1:]:
+        fields = line.split()
+        if (len(fields) != 5 or not fields[0].startswith("/")
+                or fields[1] not in ("file", "partition")
+                or not re.fullmatch(r"-?[0-9]{1,10}", fields[4])):
+            raise MemoryGuardError("The active host swap information is invalid.")
+        name, kind = fields[:2]
+        size, used = _number(fields[2]) * 1024, _number(fields[3]) * 1024
+        if size <= 0 or used > size or name in areas:
+            raise MemoryGuardError("The active host swap information is inconsistent.")
+        areas[name] = (name, kind, size)
+        if kind == "partition" and re.fullmatch(r"zram[0-9]+", PurePosixPath(name).name):
+            zram += size - used
+        else:
+            disk += size - used
+    # meminfo and swaps are not an atomic snapshot.  Keep the smaller free
+    # amount, assigning any discrepancy to cheaper zram credit first.  Neither
+    # SwapFree nor existing zram/zswap savings is added as another pool.
+    disk, zram = _cap_swap(disk, zram, free)
+    return disk, zram, tuple(sorted(areas.values()))
 
 
 def _sample(proc_root: Path, cg_root: Path) -> _Snapshot:
-    pid, ticks, rss, membership = _process(proc_root)
+    pid, ticks, rss, process_swap, membership = _process(proc_root)
     meminfo = _text(proc_root / "meminfo")
     available = _bytes_field(meminfo, "MemAvailable")
     total = _bytes_field(meminfo, "MemTotal")
     if total <= 0 or not 0 <= available <= total:
         raise MemoryGuardError("Host available memory could not be checked reliably.")
-    usage, identity, boundaries = _cgroup(proc_root, cg_root, membership)
-    return _Snapshot(pid, ticks, rss, usage, available, identity, boundaries)
+    disk, zram, areas = _swap_free(proc_root, meminfo)
+    usage, identity, boundaries, swap_available, swap_limits = _cgroup(
+        proc_root, cg_root, membership,
+    )
+    return _Snapshot(pid, ticks, rss, process_swap, usage, available, disk, zram,
+                     swap_available, identity, boundaries, swap_limits, areas)
 
 
 def check_memory_headroom(
@@ -366,27 +472,54 @@ def check_memory_headroom(
         second.pid, second.start_ticks, second.identity
     ):
         raise MemoryGuardError("AdGuard Home is restarting or changing; try again after it settles.")
-    for before, after in ((first.rss, second.rss), (first.cg_usage, second.cg_usage)):
+    for before, after in (
+        (first.rss + first.process_swap, second.rss + second.process_swap),
+        (first.cg_usage, second.cg_usage),
+    ):
         if after - before > max(32 * MIB, before // 20):
             raise MemoryGuardError("AdGuard Home's memory use is still growing; try again after it settles.")
     first_limits = {entry.key: entry.limit for entry in first.boundaries}
     second_limits = {entry.key: entry.limit for entry in second.boundaries}
-    if first_limits != second_limits:
+    if first_limits != second_limits or first.swap_limits != second.swap_limits:
         raise MemoryGuardError("AdGuard Home's memory limits changed during the check; try again later.")
+    if first.swap_areas != second.swap_areas:
+        raise MemoryGuardError("The host's active swap changed during the check; try again later.")
 
-    footprint = max(first.rss, second.rss, first.cg_usage, second.cg_usage)
-    extra_required = footprint + 256 * MIB
+    footprint = max(first.rss + first.process_swap, second.rss + second.process_swap,
+                    first.cg_usage, second.cg_usage)
+    extra_required = footprint + REBUILD_PADDING
     available = min(first.host_available, second.host_available)
-    if available < extra_required + 256 * MIB:
+    disk_free = min(first.disk_swap_free, second.disk_swap_free)
+    zram_free = min(first.zram_swap_free, second.zram_swap_free)
+    allowance = min([disk_free + zram_free] + [value for value in (
+        first.swap_allowance, second.swap_allowance,
+    ) if value is not None])
+    usable_disk, usable_zram = _cap_swap(disk_free, zram_free, allowance)
+    swap_credit = usable_disk + usable_zram // ZRAM_CREDIT_DIVISOR
+    effective_available = available + swap_credit
+    if available < HOST_RESERVE:
         raise MemoryGuardError(
-            "Not enough free RAM to safely attempt a filter update. "
-            "The website is still blocked; try again after memory use falls."
+            f"Only {available / MIB:.1f} MiB of real RAM is available; "
+            f"at least {HOST_RESERVE / MIB:.0f} MiB is required even with swap. "
+            "No whitelist update was started."
         )
-    headrooms = [entry.limit - entry.usage for entry in first.boundaries + second.boundaries]
-    cgroup_available = min(headrooms) if headrooms else None
-    if cgroup_available is not None and cgroup_available < extra_required + 128 * MIB:
+    if effective_available < extra_required + HOST_RESERVE:
         raise MemoryGuardError(
-            "AdGuard Home is too close to a container or parent memory limit. "
+            f"Verified RAM plus usable swap is {effective_available / MIB:.1f} MiB "
+            f"({available / MIB:.1f} MiB RAM, {swap_credit / MIB:.1f} MiB swap credit); "
+            f"{(extra_required + HOST_RESERVE) / MIB:.1f} MiB is required including reserve. "
+            "No whitelist update was started."
+        )
+    headrooms = [
+        entry.limit - entry.usage + (0 if entry.combined else swap_credit)
+        for entry in first.boundaries + second.boundaries
+    ]
+    cgroup_available = min(headrooms) if headrooms else None
+    if cgroup_available is not None and cgroup_available < extra_required + CGROUP_RESERVE:
+        raise MemoryGuardError(
+            f"Only {max(0, cgroup_available) / MIB:.1f} MiB remains within AdGuard's "
+            f"container or parent memory/swap boundaries; "
+            f"{(extra_required + CGROUP_RESERVE) / MIB:.1f} MiB is required including reserve. "
             "No whitelist update was started."
         )
     return {
@@ -394,11 +527,17 @@ def check_memory_headroom(
         "pid": second.pid,
         "cgroup_version": second.identity[0],
         "rss_mib": round(max(first.rss, second.rss) / MIB, 1),
+        "process_swap_mib": round(max(first.process_swap, second.process_swap) / MIB, 1),
         "cgroup_usage_mib": round(max(first.cg_usage, second.cg_usage) / MIB, 1),
         "host_available_mib": round(available / MIB, 1),
+        "disk_swap_free_mib": round(disk_free / MIB, 1),
+        "zram_swap_free_mib": round(zram_free / MIB, 1),
+        "swap_credit_mib": round(swap_credit / MIB, 1),
+        "zram_credit_factor": 1 / ZRAM_CREDIT_DIVISOR,
+        "effective_available_mib": round(effective_available / MIB, 1),
         "extra_required_mib": round(extra_required / MIB, 1),
         "cgroup_headroom_mib": None if cgroup_available is None else round(cgroup_available / MIB, 1),
-        "host_reserve_mib": 256,
-        "cgroup_reserve_mib": 128,
+        "host_reserve_mib": HOST_RESERVE // MIB,
+        "cgroup_reserve_mib": CGROUP_RESERVE // MIB,
         "samples": 2,
     }

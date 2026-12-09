@@ -226,8 +226,7 @@ class UnblockBackend:
             except MemoryGuardError as e:
                 print("Unblock memory preflight declined: " + str(e), flush=True)
                 raise UnblockError(503,
-                    "Unblock paused: there is not enough verified memory headroom for AdGuard. "
-                    "Nothing was changed. Try again later, or check the block-page container log.") from None
+                    f"Unblock paused: {e} Nothing was changed.") from None
             # The API has no compare-and-swap; catch edits that happened during preflight.
             if self._rules() != existing:
                 raise UnblockError(409,
