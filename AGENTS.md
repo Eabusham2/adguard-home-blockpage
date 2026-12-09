@@ -26,8 +26,9 @@ git diff --check
 ```
 
 The validation script checks syntax, source-pin equality in a Git checkout,
-unblock controls, failure on missing memory information, and local IPv4/IPv6
-HTTP behavior. It starts and stops its own temporary server.
+unblock controls, RAM/swap/zram and cgroup accounting fixtures, failure on
+missing memory information, and local IPv4/IPv6 HTTP behavior. It starts and
+stops its own temporary server.
 
 **Importing `app.py` starts its HTTP listener.** Use the validation script,
 static/AST inspection, or an isolated subprocess instead of importing it to

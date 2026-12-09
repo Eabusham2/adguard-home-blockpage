@@ -15,14 +15,14 @@ services:
     volumes_from:
       - "container:${AGH_CONTAINER:?Set AGH_CONTAINER to your existing AdGuard container name}:ro"
 
-    # Pin v0.9.16 modules; retry all four downloads if GitHub/DNS fails.
+    # Pin v0.9.17 modules; retry all four downloads if GitHub/DNS fails.
     # Only this block-page container is changed; AdGuard is never restarted.
     command:
       - sh
       - -ec
       - |
         echo "Starting AdGuard block page..."
-        SRC=https://raw.githubusercontent.com/Eabusham2/adguard-home-blockpage/644448aebda5eff86827ffc46440a8a90e541e84
+        SRC=https://raw.githubusercontent.com/Eabusham2/adguard-home-blockpage/7c83f7638b81df6a9ebe3955b2ef365d19b29df3
         until wget -q -T 15 -O /tmp/app.py "$$SRC/app.py" \
           && wget -q -T 15 -O /tmp/unblock.py "$$SRC/unblock.py" \
           && wget -q -T 15 -O /tmp/memory_guard.py "$$SRC/memory_guard.py" \
@@ -31,7 +31,7 @@ services:
           sleep 5
         done
         python -m py_compile /tmp/app.py /tmp/unblock.py /tmp/memory_guard.py /tmp/unblock_ui.py
-        echo "Downloaded and syntax-checked v0.9.16 - starting..."
+        echo "Downloaded and syntax-checked v0.9.17 - starting..."
         exec python -u /tmp/app.py
 
     environment:

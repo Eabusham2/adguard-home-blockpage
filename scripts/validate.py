@@ -20,6 +20,8 @@ def main():
     for name in MODULES:
         compile((ROOT / name).read_bytes(), name, "exec")
 
+    subprocess.run([sys.executable, "scripts/test_memory_guard.py"], cwd=ROOT, check=True)
+
     # A pinned source download must run exactly the code in the selected release.
     stack = (ROOT / "portainer-stack.yml").read_text()
     match = re.search(r"SRC=https://raw\.githubusercontent\.com/"
@@ -39,7 +41,7 @@ def main():
         os.environ["AGH_URL"] = "http://127.0.0.1:1"
         sys.path.insert(0, str(ROOT))
         import unblock_ui
-        from unblock import normalize_host
+        from unblock import UnblockBackend, UnblockError, normalize_host
         from memory_guard import MemoryGuardError, check_memory_headroom
 
         assert normalize_host("Example.COM") == "example.com"
@@ -61,6 +63,30 @@ def main():
             pass
         else:
             raise AssertionError("Missing memory information must fail closed")
+
+        # A declined memory check must explain the cause and send no API writes.
+        reason = "The running AdGuard Home process could not be identified."
+        writes = []
+
+        def declined_memory(_url):
+            raise MemoryGuardError(reason)
+
+        def local_api(path, _params=None):
+            if path == "/control/filtering/status":
+                return {"enabled": True, "user_rules": []}
+            return {"reason": "FilteredBlackList"}
+
+        backend = UnblockBackend(local_api, lambda *args: writes.append(args),
+                                 "http://127.0.0.1:1", directory, declined_memory)
+        try:
+            backend.run("example.com", "192.0.2.20")
+        except UnblockError as error:
+            assert error.status == 503 and reason in error.message
+        else:
+            raise AssertionError("A declined preflight must stop the update")
+        assert not writes
+        assert not (Path(directory) / "unblock-state.json").exists()
+        assert not (Path(directory) / "user-rules-backup.json").exists()
 
         with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
             probe.bind(("::1", 0))
@@ -95,7 +121,7 @@ def main():
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.communicate()
-    print("Python syntax, source pin, unblock controls, fail-closed memory check, "
+    print("Python syntax, memory-accounting regressions, source pin, unblock controls, fail-closed memory check, "
           "and IPv4/IPv6 HTTP smoke checks passed")
 
 

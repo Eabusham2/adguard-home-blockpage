@@ -71,7 +71,7 @@ jobs:
                   assert block["dns"] == [os.environ["AGH_DNS_SERVER"], os.environ["FALLBACK_DNS_SERVER"]]
                   assert block["volumes_from"] == ["container:example-adguard:ro"]
                   command = block["command"][-1]
-                  assert "644448aebda5eff86827ffc46440a8a90e541e84" in command
+                  assert "7c83f7638b81df6a9ebe3955b2ef365d19b29df3" in command
                   for module in ("app.py", "unblock.py", "memory_guard.py", "unblock_ui.py"):
                       assert module in command
           print("Both Compose configurations valid")

@@ -155,7 +155,7 @@ be limited to particular administrator devices on IPv6.
 The action uses a short-lived, client-bound token and same-origin requests.
 AdGuard credentials remain on the server. Before changing custom rules, it:
 
-- Checks local process/host/cgroup memory headroom twice.
+- Checks local process/host/cgroup memory headroom twice, including usable swap.
 - Serializes updates and backs up the previous custom-rule list.
 - Persists pending state before sending a write, then checks A and AAAA results.
 - Applies a cooldown and never automatically repeats an uncertain write.
@@ -165,6 +165,41 @@ check reduces risk but cannot guarantee that a rebuild will fit in RAM. Missing
 memory data, multiple AdGuard processes, or insufficient headroom declines the
 operation. Do not remove the read-only `/proc` and cgroup mounts, host cgroup
 namespace, or persistent state volume to work around a declined operation.
+
+### Memory calculation (v0.9.17)
+
+The preflight uses the same swap weighting as Bonsai:
+
+```text
+effective available = MemAvailable + free active disk swap + 50% of free active zram
+```
+
+Only active devices in `/proc/swaps` count. zram is compressed, RAM-backed swap,
+so its unused logical capacity receives half credit rather than being treated
+as independent physical RAM. This is an estimate, not a measured future
+compression ratio. `SwapFree`, already compressed pages, and reclaimable cache
+are not added again. The swap allowance is also capped by AdGuard's own
+container and parent limits; free host swap cannot bypass a disabled or
+exhausted container swap allowance. Missing optional swap accounting falls back
+to a RAM-only check.
+
+| Buffer | Previous | v0.9.17 |
+| --- | ---: | ---: |
+| Extra space beyond another measured AdGuard footprint | 256 MiB | 64 MiB |
+| Host reserve | 256 MiB | 64 MiB |
+| Container/parent reserve | 128 MiB | 32 MiB |
+
+The footprint includes swapped-out AdGuard memory as well as resident memory,
+and remains at least the measured leaf-cgroup RAM usage. At least 64 MiB of
+actual available host RAM is still required. cgroup v2 RAM and swap limits are
+handled separately; cgroup v1's combined RAM-plus-swap limit caps the total
+once. `memory.high` remains a conservative preflight boundary even though the
+kernel uses it for throttling rather than as a hard allocation limit.
+
+Container logs show the RAM, disk-swap, zram, credited swap, and effective
+headroom used by a successful preflight. A declined request now shows the
+specific non-secret reason on the page, including available/required amounts
+when capacity is insufficient.
 
 After a successful change, clients can retain their earlier DNS answer; wait
 and refresh if the page persists. An unconfirmed change remains pending across
